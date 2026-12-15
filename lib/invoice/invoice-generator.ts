@@ -7,7 +7,7 @@
 import jsPDF from 'jspdf';
 import { SupplierInvoiceData } from './invoice-types';
 import { COMPANY_INFO } from './invoice-config';
-import { renderBrandedDocument, formatDocDate, money } from './branded-pdf';
+import { renderBrandedDocument, formatDocDate, money, pickupParty, freightRow } from './branded-pdf';
 
 const join = (...parts: (string | undefined | null)[]) =>
   parts.map(p => (p || '').trim()).filter(Boolean).join(' ');
@@ -30,10 +30,7 @@ export const generateInvoicePDF = (invoiceData: SupplierInvoiceData, captureId?:
       value: `-${money(invoiceData.discountAmount)}`,
     });
   }
-  totalsRows.push({
-    label: 'Shipping',
-    value: invoiceData.shippingCharge === 0 ? 'Free' : money(invoiceData.shippingCharge),
-  });
+  totalsRows.push(freightRow(invoiceData.shippingCharge, invoiceData.fulfilment));
   totalsRows.push({ label: 'GST 10%', value: money(invoiceData.gst) });
 
   const infoLines: { text: string; bold?: boolean }[] = [
@@ -68,11 +65,13 @@ export const generateInvoicePDF = (invoiceData: SupplierInvoiceData, captureId?:
         'Australia',
       ],
     },
-    shipTo: {
-      heading: 'Deliver To',
-      name: ship.company || c.name,
-      lines: [ship.address, join(ship.suburb, ship.state, ship.postcode), 'Australia'],
-    },
+    shipTo: invoiceData.fulfilment === 'pickup'
+      ? pickupParty()
+      : {
+          heading: 'Deliver To',
+          name: ship.company || c.name,
+          lines: [ship.address, join(ship.suburb, ship.state, ship.postcode), 'Australia'],
+        },
     details: {
       heading: 'Contact & Payment',
       rows: [

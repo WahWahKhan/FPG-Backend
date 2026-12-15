@@ -384,7 +384,9 @@ export default async function handler(req, res) {
             // skipped (delivery-store), so retries never double-send.
             // ============================================
             const customerSubject = `Your Order Confirmation - Order #${currentOrderNumber}`;
-            const businessSubject = `New Order Received - Order #${currentOrderNumber}`;
+            // Pickup orders ("Pick up from our store") are flagged in the business subject.
+            const isPickupOrder = payload.fulfilment === 'pickup';
+            const businessSubject = `New ${isPickupOrder ? 'PICKUP ' : ''}Order Received - Order #${currentOrderNumber}`;
 
             console.log(`Sending emails for order ${currentOrderNumber}`);
             console.log(`Customer email to: ${customerEmailAddress}`);
@@ -497,6 +499,8 @@ export default async function handler(req, res) {
                                 orderNumber: currentOrderNumber,
                                 paypalCaptureID: payload.paypalCaptureID,
                                 userDetails,
+                                fulfilment: payload.fulfilment,
+                                pickupReadyUrl: payload.pickupReadyUrl,
                                 testingMode: TESTING_MODE,
                                 reason: 'Microsoft email failed'
                             }, actualPdfAttachments);

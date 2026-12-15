@@ -10,7 +10,7 @@
 // cases and never low. create-order remains the sole price authority at capture.
 // ============================================================================
 
-import { priceCart, PricingError } from '../../../lib/pricing';
+import { priceCart, normalizeFulfilment, PricingError } from '../../../lib/pricing';
 import { applyPayPalCors } from '../../../lib/paypal/env';
 
 export default async function handler(req, res) {
@@ -22,13 +22,13 @@ export default async function handler(req, res) {
         return res.status(405).json({ error: `Method ${req.method} Not Allowed` });
     }
 
-    const { items } = req.body || {};
+    const { items, fulfilment } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
         return res.status(400).json({ error: 'Missing required "items" array.' });
     }
 
     try {
-        const pricing = await priceCart(items);
+        const pricing = await priceCart(items, { fulfilment: normalizeFulfilment(fulfilment) });
         return res.status(200).json({
             // Shape must match create-order.js's breakdown exactly — the frontend
             // types both as ServerBreakdown and picks between them at display time.
@@ -39,6 +39,7 @@ export default async function handler(req, res) {
             // that fires on every cart change.
             breakdown: {
                 currency: pricing.currency,
+                fulfilment: pricing.fulfilment,
                 subtotal: pricing.subtotal,
                 shipping: pricing.shipping,
                 gst: pricing.gst,

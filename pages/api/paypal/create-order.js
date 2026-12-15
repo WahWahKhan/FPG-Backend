@@ -13,7 +13,7 @@
 // ============================================================================
 
 import fetch from 'node-fetch';
-import { priceCart, PricingError } from '../../../lib/pricing';
+import { priceCart, totalsFromLines, normalizeFulfilment, PricingError } from '../../../lib/pricing';
 import { resolveDevPricing } from '../../../lib/pricing/dev-pricing';
 import * as quoteStore from '../../../lib/quote-store';
 import { applyPayPalCors, resolvePayPalCredentials } from '../../../lib/paypal/env';
@@ -89,6 +89,9 @@ export default async function handler(req, res) {
     console.log('Received request to /api/paypal/create-order (server-authority)');
 
     const { items, shipping, devMode, orderNumber, savedCartToken } = req.body || {};
+    // "Pick up from our store" (no freight) or delivery. Stored in the quote
+    // below; capture-order reads it ONLY from there, never from its own request.
+    const fulfilment = normalizeFulfilment(req.body && req.body.fulfilment);
 
     // Reject the legacy client-priced contract outright — this closes the hole.
     if (!Array.isArray(items)) {
@@ -120,7 +123,7 @@ export default async function handler(req, res) {
         accessTokenPromise.catch(() => {});
 
         // --- 1. Recompute every price from trusted data. ---
-        const currentPricing = await priceCart(items);
+        const currentPricing = await priceCart(items, { fulfilment });
         console.log(`🧾 Server-computed total: A$${currentPricing.amountValue} (subtotal ${currentPricing.subtotal}, gst ${currentPricing.gst})`);
 
         // --- 1b. Saved-cart 7-day price hold (slice-2). ---------------------
@@ -138,11 +141,18 @@ export default async function handler(req, res) {
                 if (saved && saved.quote && saved.quote.amountValue && saved.savedAt) {
                     const within7d = (Date.now() - new Date(saved.savedAt).getTime()) <= PRICE_HOLD_MS;
                     const unchanged = itemsSignature(saved.serverItems) === itemsSignature(items);
-                    if (within7d && unchanged) {
-                        const heldIsLower = parseFloat(saved.quote.amountValue) <= parseFloat(currentPricing.amountValue);
-                        pricing = heldIsLower ? saved.quote : currentPricing;
+                    // The hold covers ITEM prices only. Re-total the held lines for
+                    // the delivery method chosen now, so a cart saved with delivery
+                    // and paid as pickup (or the other way round) is never charged
+                    // the wrong freight.
+                    const held = Array.isArray(saved.quote.lines) && saved.quote.lines.length > 0
+                        ? totalsFromLines(saved.quote.lines, fulfilment)
+                        : null;
+                    if (within7d && unchanged && held) {
+                        const heldIsLower = parseFloat(held.amountValue) <= parseFloat(currentPricing.amountValue);
+                        pricing = heldIsLower ? held : currentPricing;
                         priceHoldApplied = true;
-                        console.log(`🔒 Price hold applied: held A$${saved.quote.amountValue}, current A$${currentPricing.amountValue} → charging A$${pricing.amountValue}`);
+                        console.log(`🔒 Price hold applied (${fulfilment}): held A$${held.amountValue}, current A$${currentPricing.amountValue} → charging A$${pricing.amountValue}`);
                     } else {
                         console.log(`ℹ️ Price hold NOT applied (within7d=${within7d}, cartUnchanged=${unchanged}); using current price.`);
                     }
@@ -220,6 +230,7 @@ export default async function handler(req, res) {
             devApplied: dev.active,
             priceHoldApplied,
             realAmountValue: pricing.amountValue,
+            fulfilment,
             pricing: {
                 subtotal: pricing.subtotal,
                 shipping: pricing.shipping,
@@ -227,7 +238,7 @@ export default async function handler(req, res) {
                 total: pricing.total,
                 lines: pricing.lines,
             },
-            shippingAddress: shipping || null,
+            shippingAddress: fulfilment === 'pickup' ? null : (shipping || null),
             internalOrderNumber: orderNumber || null,
             // Carried so capture-order can single-use-invalidate the saved-cart
             // link once this order is successfully paid (prevents re-paying the
@@ -244,6 +255,7 @@ export default async function handler(req, res) {
             amount: { currency: pricing.currency, value: chargeValue },
             breakdown: {
                 currency: pricing.currency,
+                fulfilment,
                 subtotal: pricing.subtotal,
                 shipping: pricing.shipping,
                 gst: pricing.gst,

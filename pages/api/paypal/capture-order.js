@@ -12,6 +12,7 @@ import * as quoteStore from '../../../lib/quote-store';
 import { equalToCent } from '../../../lib/pricing/money';
 import { applyPayPalCors, resolvePayPalCredentials } from '../../../lib/paypal/env';
 import { sendTelegramAlert } from '../../../lib/alerts/telegram';
+import { buildPickupReadyUrl } from '../../../lib/pickup-link';
 
 // ============================================================================
 // Business alert for the two genuinely-abnormal PayPal capture failures
@@ -800,6 +801,12 @@ export default async function handler(req, res) {
         // Determine callback URL and local mode early (needed by STEP 5.5 and STEP 6)
         const callbackUrl = getBackendCallbackUrl('/api/send-email');
 
+        // "Pick up from our store": read ONLY from the server quote that
+        // create-order priced (no freight was charged). Never from this
+        // request's body, so a delivery order can't be relabelled as pickup.
+        const fulfilment = serverQuote && serverQuote.fulfilment === 'pickup' ? 'pickup' : 'delivery';
+        if (fulfilment === 'pickup') console.log(`🏬 Order ${orderNumber} is a PICKUP order (no freight)`);
+
         const isLocalMode = callbackUrl.includes('localhost') || callbackUrl.includes('127.0.0.1');
 
         let invoiceBlobUrl = null;
@@ -878,6 +885,7 @@ export default async function handler(req, res) {
                     postcode: userDetails.postcode || '',
                 },
                 shippingAddress: null,
+                fulfilment,
                 items: invoiceLineItems,
                 subtotal: totals.subtotal || 0,
                 shippingCharge: totals.shipping || 0,
@@ -954,6 +962,28 @@ export default async function handler(req, res) {
         
         console.log(`📧 Preparing order ${orderNumber} for QStash...`);
         
+        // Pickup orders: keep a small record for the "Mark ready for pickup"
+        // button (90 days) and build its signed link for the business email.
+        // Non-fatal: if this fails the emails still go out, without the button.
+        let pickupReadyUrl = '';
+        if (fulfilment === 'pickup') {
+            try {
+                await quoteStore.savePickupOrder(orderNumber, {
+                    customerName: `${userDetails.firstName || ''} ${userDetails.lastName || ''}`.trim(),
+                    customerEmail: userDetails.email || '',
+                    phone: userDetails.phone || '',
+                    company: userDetails.companyName || '',
+                    total: totals.total || 0,
+                    paypalCaptureID: captureId,
+                    testingMode: TESTING_MODE,
+                });
+                pickupReadyUrl = buildPickupReadyUrl(orderNumber);
+                if (!pickupReadyUrl) console.warn('⚠️ PICKUP_LINK_SECRET not set: business email will have no ready-for-pickup button');
+            } catch (pickupErr) {
+                console.error('⚠️ Could not save pickup record (emails still sent, no ready button):', pickupErr.message);
+            }
+        }
+
         // Generate email templates (updated to include trac360Orders)
         console.log('📧 Generating email templates...');
         const emailTemplates = generateEmailTemplates(
@@ -966,7 +996,8 @@ export default async function handler(req, res) {
             totals,
             captureId,
             TESTING_MODE,
-            tube360Orders
+            tube360Orders,
+            { fulfilment, pickupReadyUrl }
         );
         
         console.log('✅ Email templates generated:', {
@@ -1006,6 +1037,8 @@ export default async function handler(req, res) {
             tube360Orders: sanitizedTube360Orders,
             blobUrls,
             totals,
+            fulfilment,
+            pickupReadyUrl,
             testingMode: TESTING_MODE,
             emailTemplates: emailTemplates
         };
