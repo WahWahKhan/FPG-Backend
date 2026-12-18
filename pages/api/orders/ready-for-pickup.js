@@ -20,58 +20,9 @@
 import { verifyPickupSignature, isPickupLinkConfigured } from '../../../lib/pickup-link';
 import * as quoteStore from '../../../lib/quote-store';
 import { generatePickupReadyEmailTemplate } from '../../../lib/qstash-helper';
-import { businessEmail, isMailConfigured, getGraphAccessToken, sendGraphMail, TESTING_MODE } from '../../../lib/graph-mail';
-import { sendPostmarkEmail, isPostmarkConfigured } from '../../../lib/email/postmark';
-
-const esc = (v) =>
-    String(v == null ? '' : v)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-
-const melbourne = (iso) => {
-    try {
-        return new Date(iso).toLocaleString('en-AU', {
-            timeZone: 'Australia/Melbourne',
-            day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit',
-        });
-    } catch {
-        return iso || '';
-    }
-};
-
-function page(res, status, title, bodyHtml) {
-    res.status(status);
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    return res.send(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="robots" content="noindex, nofollow">
-<title>${esc(title)}</title>
-<style>
-  body { margin: 0; font-family: Arial, sans-serif; background: #f4f4f4; color: #222; }
-  .card { max-width: 520px; margin: 32px auto; background: #fff; border-radius: 14px; overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
-  .head { background: #111; color: #ECB444; padding: 22px 24px; font-size: 20px; font-weight: bold; }
-  .body { padding: 22px 24px; line-height: 1.5; }
-  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 16px 0; }
-  dt { color: #666; } dd { margin: 0; font-weight: bold; }
-  button { font: inherit; font-weight: bold; border: 0; border-radius: 999px; padding: 14px 24px; cursor: pointer; width: 100%; }
-  .primary { background: #ECB444; color: #111; }
-  .secondary { background: #eee; color: #222; margin-top: 10px; }
-  .note { background: #fff8e6; border-left: 4px solid #ECB444; padding: 12px 14px; margin: 14px 0; }
-  .ok { background: #e8f7ee; border-left: 4px solid #28a745; padding: 12px 14px; margin: 14px 0; }
-  .err { background: #fdecea; border-left: 4px solid #d9534f; padding: 12px 14px; margin: 14px 0; }
-</style>
-</head>
-<body><div class="card"><div class="head">${esc(title)}</div><div class="body">${bodyHtml}</div></div></body>
-</html>`);
-}
+import { page, esc, melbourne, sendCustomerEmail } from '../../../lib/order-actions';
+import { TESTING_MODE } from '../../../lib/graph-mail';
+import { isOrdersSheetConfigured, updateOrderRow, sheetTimestamp } from '../../../lib/sheets/orders-sheet';
 
 function orderDetailsHtml(record) {
     return `<dl>
@@ -99,40 +50,7 @@ async function sendReadyEmail(record) {
         customerName: record.customerName,
         testingMode: TESTING_MODE,
     });
-    const replyTo = businessEmail();
-    const errors = [];
-
-    if (isMailConfigured()) {
-        try {
-            const token = await getGraphAccessToken();
-            await sendGraphMail(token, { to: record.customerEmail, subject, html, replyTo });
-            return { via: 'graph' };
-        } catch (err) {
-            console.error('⚠️ Ready-for-pickup email via Graph failed:', err.message);
-            errors.push(`graph: ${err.message}`);
-        }
-    } else {
-        errors.push('graph: not configured');
-    }
-
-    if (isPostmarkConfigured()) {
-        try {
-            await sendPostmarkEmail({
-                to: record.customerEmail,
-                subject: TESTING_MODE ? `[TEST] ${subject}` : subject,
-                html,
-                replyTo,
-                tag: 'pickup-ready',
-            });
-            return { via: 'postmark' };
-        } catch (err) {
-            console.error('❌ Ready-for-pickup email via Postmark failed:', err.message);
-            errors.push(`postmark: ${err.message}`);
-        }
-    } else {
-        errors.push('postmark: not configured');
-    }
-    throw new Error(errors.join('; '));
+    return sendCustomerEmail({ to: record.customerEmail, subject, html, tag: 'pickup-ready' });
 }
 
 export default async function handler(req, res) {
@@ -162,7 +80,7 @@ export default async function handler(req, res) {
         console.error('❌ Pickup record lookup failed:', err.message);
         return page(res, 503, 'Temporarily unavailable', '<div class="err">Could not load the order just now. Please try again shortly.</div>');
     }
-    if (!record) {
+    if (!record || record.fulfilment === 'delivery') {
         return page(res, 404, 'Order not found', `<div class="err">No pickup record was found for order #${esc(orderNumber)}. Records are kept for 90 days. Please email the customer directly.</div>`);
     }
     if (!record.customerEmail) {
@@ -205,9 +123,21 @@ ${confirmForm(orderNumber, sig, { resend: true, label: 'Send the ready email aga
         const { via } = await sendReadyEmail(record);
         const updated = await quoteStore.markPickupReady(orderNumber, { readyEmailVia: via });
         console.log(`✅ Ready-for-pickup email sent for ${orderNumber} via ${via}`);
+        let sheetNote = '';
+        if (isOrdersSheetConfigured()) {
+            const readyTime = sheetTimestamp(new Date(updated.readyAt));
+            try {
+                await updateOrderRow(orderNumber, { 'Ready for pickup': readyTime }, { test: updated.testOrder });
+                sheetNote = '<p>The order sheet has been updated.</p>';
+            } catch (sheetErr) {
+                console.error(`⚠️ Ready time not written to the sheet for ${orderNumber}:`, sheetErr.message);
+                sheetNote = `<div class="note">The order sheet could not be updated. Please type ${esc(readyTime)} into the "Ready for pickup" column of its row.</div>`;
+            }
+        }
         return page(res, 200, 'Customer emailed', `${orderDetailsHtml(updated)}
 <div class="ok">Done. ${esc(record.customerEmail)} has been emailed that order #${esc(orderNumber)} is ready to collect.</div>
-<p>When they collect, check the order number or their confirmation email.</p>`);
+<p>When they collect, check the order number or their confirmation email.</p>
+${sheetNote}`);
     } catch (err) {
         console.error(`❌ Ready-for-pickup email failed for ${orderNumber}:`, err.message);
         return page(res, 502, 'Email not sent', `${orderDetailsHtml(record)}

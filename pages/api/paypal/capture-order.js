@@ -11,6 +11,8 @@ import { generateInvoicePDF } from '../../../lib/invoice/invoice-generator';
 import * as quoteStore from '../../../lib/quote-store';
 import { equalToCent } from '../../../lib/pricing/money';
 import { applyPayPalCors, resolvePayPalCredentials } from '../../../lib/paypal/env';
+import { buildDespatchUrl } from '../../../lib/pickup-link';
+import { isOrdersSheetConfigured, buildOrderRow, appendOrderRow } from '../../../lib/sheets/orders-sheet';
 import { sendTelegramAlert } from '../../../lib/alerts/telegram';
 import { buildPickupReadyUrl } from '../../../lib/pickup-link';
 
@@ -266,6 +268,30 @@ async function getPayPalAccessToken(PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET, PAYP
     } catch (error) { 
         console.error("Error fetching PayPal access token:", error); 
         throw new Error('Could not obtain PayPal access token.'); 
+    }
+}
+
+/** Write the order sheet row. Never throws: a failure only raises an alert. */
+async function recordOrderInSheet(order, test) {
+    if (!isOrdersSheetConfigured()) {
+        console.warn('⚠️ Order sheet not set up (INVOICE_SHEET_ID / GOOGLE_* env vars): order not recorded');
+        return;
+    }
+    let row;
+    try {
+        row = buildOrderRow(order);
+        await appendOrderRow(row, { test });
+        console.log(`🧾 Order ${order.orderNumber} added to the order sheet`);
+    } catch (err) {
+        console.error(`⚠️ Order ${order.orderNumber} not written to the order sheet:`, err.message);
+        try {
+            await sendTelegramAlert(
+                `Order ${order.orderNumber} was paid but NOT added to the order sheet (${err.message}). Please add it by hand:\n` +
+                Object.entries(row || {}).filter(([, v]) => v !== '').map(([k, v]) => `${k}: ${v}`).join('\n')
+            );
+        } catch (alertErr) {
+            console.error('⚠️ Order sheet alert failed too:', alertErr.message);
+        }
     }
 }
 
@@ -794,6 +820,16 @@ export default async function handler(req, res) {
             inventoryUpdated: inventoryResult.success
         });
 
+        // Order sheet: one row per order. Started now, awaited just before the
+        // response; it never fails the order (a Telegram alert asks for the row
+        // to be typed in by hand instead).
+        const testOrder = TESTING_MODE || PAYPAL_API_BASE.includes('sandbox');
+        const sheetWrite = recordOrderInSheet({
+            orderNumber, userDetails, totals, paypalCaptureID: captureId,
+            fulfilment: serverQuote && serverQuote.fulfilment === 'pickup' ? 'pickup' : 'delivery',
+            websiteProducts, pwaOrders, trac360Orders, function360Orders, tube360Orders,
+        }, testOrder);
+
         // ============================================================================
         // STEP 5.5: Generate invoice PDF for all order types
         // ============================================================================
@@ -810,6 +846,8 @@ export default async function handler(req, res) {
         const isLocalMode = callbackUrl.includes('localhost') || callbackUrl.includes('127.0.0.1');
 
         let invoiceBlobUrl = null;
+        // Local mode has no Blob upload: the invoice rides in the email payload.
+        let localInvoiceAttachment = null;
 
         try {
             console.log('📄 Generating invoice PDF for order...');
@@ -907,7 +945,8 @@ export default async function handler(req, res) {
                 invoiceBlobUrl = { url: invoiceBlob.url, name: `INV-${orderNumber}.pdf`, filename: `INV-${orderNumber}.pdf`, type: 'invoice' };
                 console.log(`✅ Invoice PDF uploaded: ${invoiceBlob.url}`);
             } else {
-                console.log('📎 LOCAL MODE: Skipping invoice PDF Blob upload');
+                localInvoiceAttachment = { name: `INV-${orderNumber}.pdf`, contentBytes: base64Data };
+                console.log('📎 LOCAL MODE: Skipping invoice PDF Blob upload, attaching it directly');
             }
 
         } catch (invoiceError) {
@@ -962,26 +1001,29 @@ export default async function handler(req, res) {
         
         console.log(`📧 Preparing order ${orderNumber} for QStash...`);
         
-        // Pickup orders: keep a small record for the "Mark ready for pickup"
-        // button (90 days) and build its signed link for the business email.
+        // Keep a small record for the business email's button (90 days) and
+        // build its signed link: "Mark ready for pickup" or "Mark despatched".
         // Non-fatal: if this fails the emails still go out, without the button.
         let pickupReadyUrl = '';
-        if (fulfilment === 'pickup') {
-            try {
-                await quoteStore.savePickupOrder(orderNumber, {
-                    customerName: `${userDetails.firstName || ''} ${userDetails.lastName || ''}`.trim(),
-                    customerEmail: userDetails.email || '',
-                    phone: userDetails.phone || '',
-                    company: userDetails.companyName || '',
-                    total: totals.total || 0,
-                    paypalCaptureID: captureId,
-                    testingMode: TESTING_MODE,
-                });
-                pickupReadyUrl = buildPickupReadyUrl(orderNumber);
-                if (!pickupReadyUrl) console.warn('⚠️ PICKUP_LINK_SECRET not set: business email will have no ready-for-pickup button');
-            } catch (pickupErr) {
-                console.error('⚠️ Could not save pickup record (emails still sent, no ready button):', pickupErr.message);
-            }
+        let despatchUrl = '';
+        try {
+            await quoteStore.savePickupOrder(orderNumber, {
+                fulfilment,
+                testOrder,
+                customerName: `${userDetails.firstName || ''} ${userDetails.lastName || ''}`.trim(),
+                customerEmail: userDetails.email || '',
+                phone: userDetails.phone || '',
+                company: userDetails.companyName || '',
+                address: fulfilment === 'pickup' ? '' : [userDetails.address, userDetails.city, `${userDetails.state || ''} ${userDetails.postcode || ''}`.trim()].filter(Boolean).join(', '),
+                total: totals.total || 0,
+                paypalCaptureID: captureId,
+                testingMode: TESTING_MODE,
+            });
+            if (fulfilment === 'pickup') pickupReadyUrl = buildPickupReadyUrl(orderNumber);
+            else despatchUrl = buildDespatchUrl(orderNumber);
+            if (!pickupReadyUrl && !despatchUrl) console.warn('⚠️ PICKUP_LINK_SECRET not set: business email will have no button');
+        } catch (recordErr) {
+            console.error('⚠️ Could not save the order record (emails still sent, no button):', recordErr.message);
         }
 
         // Generate email templates (updated to include trac360Orders)
@@ -997,7 +1039,7 @@ export default async function handler(req, res) {
             captureId,
             TESTING_MODE,
             tube360Orders,
-            { fulfilment, pickupReadyUrl }
+            { fulfilment, pickupReadyUrl, despatchUrl }
         );
         
         console.log('✅ Email templates generated:', {
@@ -1036,9 +1078,11 @@ export default async function handler(req, res) {
             function360Orders: sanitizedFunction360Orders,
             tube360Orders: sanitizedTube360Orders,
             blobUrls,
+            ...(localInvoiceAttachment && { localInvoiceAttachment }),
             totals,
             fulfilment,
             pickupReadyUrl,
+            despatchUrl,
             testingMode: TESTING_MODE,
             emailTemplates: emailTemplates
         };
@@ -1053,6 +1097,8 @@ export default async function handler(req, res) {
         // ============================================================================
         // 🆕 LOCAL MODE: Bypass QStash and send emails directly
         // ============================================================================
+
+        await sheetWrite;
 
         if (isLocalMode) {
             console.log('📧 LOCAL MODE: Bypassing QStash, calling send-email directly...');

@@ -40,6 +40,20 @@ const checkRateLimit = (identifier: string): boolean => {
   return true;
 };
 
+// Neutralise HTML in request data before it goes into an email.
+function asText<T>(value: T): T {
+  if (typeof value === 'string') {
+    return value.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') as T;
+  }
+  if (Array.isArray(value)) return value.map(asText) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, k === 'pdfDataUrl' ? v : asText(v)])
+    ) as T;
+  }
+  return value;
+}
+
 // Upload PDFs to Vercel Blob
 async function uploadPDFsToBlob(ordersWithPDFs: any[], cartNumber: string) {
   const blobUrls = [];
@@ -144,6 +158,13 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     // in: document number field, Blob folder, and which email template to use)
     // ============================================================================
     if (requestType === 'invoice' || requestType === 'quote') {
+      // Staff documents: only the website's staff-only route (which holds the
+      // server key) may send them. CORS alone does not stop a direct request.
+      const key = process.env.VALID_SERVER_KEY;
+      if (!key || req.headers['x-server-key'] !== key) {
+        return res.status(403).json({ error: 'Unauthorized' });
+      }
+
       const isQuote = requestType === 'quote';
       const { invoiceData, quoteData, pdfData, customerEmail, customOrderPdfs } = req.body;
       const documentData = isQuote ? quoteData : invoiceData;
@@ -359,9 +380,14 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       return res.status(400).json({ error: 'User details are required' });
     }
 
-    // Rate limiting
+    if (!/^[^\s@<>",;]+@[^\s@<>",;]+$/.test(String(userDetails.email))) {
+      return res.status(400).json({ error: 'A valid email address is required' });
+    }
+
+    // Rate limiting: per address and per sender's IP (per server instance)
     const rateLimitKey = userDetails.email.toLowerCase();
-    if (!checkRateLimit(rateLimitKey)) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+    if (!checkRateLimit(rateLimitKey) || !checkRateLimit(`ip:${ip}`)) {
       return res.status(429).json({ error: 'Too many requests. Please try again later.' });
     }
 
@@ -423,19 +449,20 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       }
     }
 
-    // Generate email templates
+    // Generate email templates. Everything typed or sent by the browser is made
+    // harmless first, so it shows as text and can't add links or markup.
     console.log('[EMAIL] Generating cart email templates...');
     const emailTemplates = generateCartEmailTemplates(
       cartNumber,
-      userDetails,
-      websiteItems,
-      pwaItems,
-      trac360Items,
-      function360Items,
+      asText(userDetails),
+      asText(websiteItems),
+      asText(pwaItems),
+      asText(trac360Items),
+      asText(function360Items),
       totals,
-      message || '',
+      asText(message || ''),
       sendCopyToCustomer,
-      tube360Items
+      asText(tube360Items)
     );
 
     console.log('[OK] Email templates generated');

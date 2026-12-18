@@ -372,6 +372,12 @@ export default async function handler(req, res) {
                 }
             }
 
+            // Local mode only (no Blob): capture-order sends the invoice here.
+            if (payload.localInvoiceAttachment) {
+                actualPdfAttachments = [payload.localInvoiceAttachment, ...actualPdfAttachments];
+                console.log(`📎 Attached invoice ${payload.localInvoiceAttachment.name} (local mode)`);
+            }
+
             if (actualPdfAttachments && actualPdfAttachments.length > 0) {
                 console.log(`Processing ${actualPdfAttachments.length} PDF attachment(s) for order ${currentOrderNumber}`);
             }
@@ -501,6 +507,7 @@ export default async function handler(req, res) {
                                 userDetails,
                                 fulfilment: payload.fulfilment,
                                 pickupReadyUrl: payload.pickupReadyUrl,
+                                despatchUrl: payload.despatchUrl,
                                 testingMode: TESTING_MODE,
                                 reason: 'Microsoft email failed'
                             }, actualPdfAttachments);
